@@ -265,3 +265,86 @@ def test_points_sorted_by_time_and_single_point():
     assert res["path"][0]["segment_id"] == "S1"
     assert res["path"][0]["enter_time"] == res["path"][0]["leave_time"]
     assert res["gaps"] == []
+
+
+def test_alternating_disconnected_long_trajectory():
+    """1200 个采样点交替落在两条互不连通的路段上:每点各自成段,零里程。
+
+    回归用例:旧实现按不连通处递归切分,递归深度随缺口数线性增长,
+    1200 点即触发 RecursionError(500,报告不落库)。修复后应生成完整报告:
+    1200 个匹配点、1199 处 disconnected 缺口、总里程 0。
+    """
+    post_json("/api/networks", {
+        "version": "disjoint",
+        "segments": [
+            {"segment_id": "D1", "start_lat": 39.900, "start_lon": 116.400,
+             "end_lat": 39.900, "end_lon": 116.401, "length_m": 85.0},
+            {"segment_id": "D2", "start_lat": 39.910, "start_lon": 116.410,
+             "end_lat": 39.910, "end_lon": 116.411, "length_m": 85.0},
+        ],
+    })
+    n = 1200
+    base_s = 13 * 3600
+    pts = []
+    for k in range(n):
+        s = base_s + k
+        ts = f"2026-01-01T{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}Z"
+        pts.append((ts, 39.9000 if k % 2 == 0 else 39.9100,
+                    116.4002 if k % 2 == 0 else 116.4102))
+    traj = post_json("/api/trajectories", make_traj(pts, "inspection"))
+    assert traj["point_count"] == n
+
+    res = post_json("/api/match", {"trajectory_id": traj["trajectory_id"],
+                                   "network_version": "disjoint"})
+    assert res["total_points"] == res["matched_points"] == n
+    assert res["total_distance_m"] == 0.0
+    # 每个点各成一段:路径 1200 条,交替落在 D1/D2 上,进出时刻相等、里程为零
+    assert len(res["path"]) == n
+    assert [p["segment_id"] for p in res["path"]] == ["D1" if k % 2 == 0 else "D2"
+                                                      for k in range(n)]
+    assert all(p["distance_m"] == 0.0 and p["enter_time"] == p["leave_time"]
+               for p in res["path"])
+    assert [p["seq"] for p in res["path"]] == list(range(n))
+    # 相邻段两两不连通:1199 处 disconnected 缺口,时间窗为相邻采样点时刻
+    assert len(res["gaps"]) == n - 1
+    assert all(g["reason"] == "disconnected" for g in res["gaps"])
+    assert [g["seq"] for g in res["gaps"]] == list(range(n - 1))
+    for k, g in enumerate(res["gaps"]):
+        assert g["start_time"] == res["path"][k]["leave_time"]
+        assert g["end_time"] == res["path"][k + 1]["enter_time"]
+
+    # 计算与写入均成功:历史查询可见同一份完整报告
+    fetched = client.get(f"/api/analyses/{res['analysis_id']}").json()
+    assert fetched["matched_points"] == n
+    assert fetched["total_distance_m"] == 0.0
+    assert len(fetched["path"]) == n
+    assert len(fetched["gaps"]) == n - 1
+    listed = client.get("/api/analyses",
+                        params={"trajectory_id": traj["trajectory_id"]}).json()["analyses"]
+    assert [a["analysis_id"] for a in listed] == [res["analysis_id"]]
+    assert listed[0]["matched_points"] == n
+
+
+def test_match_read_batch_size_does_not_change_result(monkeypatch):
+    """按采样序号限量分批读取:批量大小(哪怕每批只读一个点)不影响匹配结果。"""
+    pts = [
+        ("2026-01-01T14:00:00Z", 39.9000, 116.4000),
+        ("2026-01-01T14:00:10Z", 39.9000, 116.4005),
+        ("2026-01-01T14:00:20Z", 39.9000, 116.4010),
+        ("2026-01-01T14:00:30Z", 39.9005, 116.4010),
+        ("2026-01-01T14:00:40Z", 39.9010, 116.4010),
+        ("2026-01-01T14:00:50Z", 39.9010, 116.4015),
+        ("2026-01-01T14:01:00Z", 39.9010, 116.4020),
+    ]
+    traj = post_json("/api/trajectories", make_traj(pts, "batched"))
+    tid = traj["trajectory_id"]
+
+    reports = []
+    for batch in ("1", "3", "256"):
+        monkeypatch.setenv("MATCH_READ_BATCH", batch)
+        res = post_json("/api/match", {"trajectory_id": tid, "network_version": "v1"})
+        res.pop("analysis_id")
+        res.pop("created_at")
+        reports.append(res)
+    assert reports[0] == reports[1] == reports[2]
+    assert [p["segment_id"] for p in reports[0]["path"]] == ["S1", "S2", "S3"]

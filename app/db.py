@@ -47,6 +47,10 @@ CREATE TABLE IF NOT EXISTS trajectory_points (
     lon             REAL NOT NULL
 );
 
+-- 匹配时按 (trajectory_id, seq) 限量分批读取轨迹点
+CREATE INDEX IF NOT EXISTS idx_trajectory_points_traj_seq
+    ON trajectory_points (trajectory_id, seq);
+
 CREATE TABLE IF NOT EXISTS analyses (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     trajectory_id    INTEGER NOT NULL REFERENCES trajectories(id),

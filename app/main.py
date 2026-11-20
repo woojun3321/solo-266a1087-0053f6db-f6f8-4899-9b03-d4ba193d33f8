@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
@@ -20,6 +21,17 @@ from . import db
 from .matcher import NetworkIndex, Segment, TrackPoint
 from .schemas import MatchRequest, NetworkCreate, TrajectoryCreate
 from .util import fmt_ts, parse_ts, utcnow
+
+# 匹配时按采样序号(seq)限量分批读取轨迹点的批量大小;
+# 批量大小只影响读取方式,不影响匹配结果(每批只读一个点也得到同一份报告)。
+DEFAULT_MATCH_READ_BATCH = 256
+
+
+def match_read_batch() -> int:
+    try:
+        return max(1, int(os.environ.get("MATCH_READ_BATCH", DEFAULT_MATCH_READ_BATCH)))
+    except ValueError:
+        return DEFAULT_MATCH_READ_BATCH
 
 
 @asynccontextmanager
@@ -170,16 +182,26 @@ def run_match(body: MatchRequest):
         seg_rows = conn.execute(
             "SELECT * FROM segments WHERE network_id = ? ORDER BY id", (net["id"],)
         ).fetchall()
-        pt_rows = conn.execute(
-            "SELECT ts, lat, lon FROM trajectory_points WHERE trajectory_id = ? ORDER BY seq",
-            (traj["id"],)
-        ).fetchall()
+        index = get_index(net["id"], seg_rows)
+        # 按采样序号(seq)限量分批读取轨迹点,逐点喂入增量匹配会话;
+        # 批量大小不影响结果:连续段在读取边界不会被切断或提前定路
+        session = index.create_session()
+        batch = match_read_batch()
+        next_seq = 0
+        while True:
+            rows = conn.execute(
+                "SELECT seq, ts, lat, lon FROM trajectory_points "
+                "WHERE trajectory_id = ? AND seq >= ? ORDER BY seq LIMIT ?",
+                (traj["id"], next_seq, batch),
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                session.add_point(TrackPoint(parse_ts(r["ts"]), r["lat"], r["lon"]))
+            next_seq = rows[-1]["seq"] + 1
+        result = session.finish()
     finally:
         conn.close()
-
-    index = get_index(net["id"], seg_rows)
-    points = [TrackPoint(parse_ts(r["ts"]), r["lat"], r["lon"]) for r in pt_rows]
-    result = index.match(points)
 
     now = fmt_ts(utcnow())
     conn = db.connect()
